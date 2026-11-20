@@ -1,0 +1,39 @@
+# EchoWrite — Python dependencies (Python 3.12). One file for every platform:
+# environment markers pick what each OS needs.
+#   macOS: ./install.sh      Windows: .\install.ps1
+# Versions are the ones tested together (macOS 2026-11-09). The MLX stack is
+# pinned exactly because Parakeet and Enhance share one MLX runtime in the
+# dictation process; it only exists on Apple Silicon Macs. Intel Macs and
+# Windows use Whisper.
+
+# Speech-to-text
+parakeet-mlx==0.5.1; sys_platform == "darwin" and platform_machine == "arm64"   # default on Apple Silicon
+mlx==0.32.4; sys_platform == "darwin" and platform_machine == "arm64"
+mlx-metal==0.32.4; sys_platform == "darwin" and platform_machine == "arm64"
+faster-whisper>=1.2.1        # every platform; the default on Windows / Intel Macs
+
+# Dictation "Enhance" (optional local LLM cleanup, Qwen2.5 7B) — Apple Silicon for now
+mlx-lm==0.32.2; sys_platform == "darwin" and platform_machine == "arm64"
+transformers==5.22.2; sys_platform == "darwin" and platform_machine == "arm64"
+
+# Audio
+sounddevice>=0.5.5
+soundfile>=0.13.1
+numpy>=2.4,<3
+scipy>=1.17                  # resampling
+soundcard>=0.4.6; sys_platform == "win32"   # Windows: record what the PC plays (WASAPI loopback)
+
+# Voice recognition (names the people on the Others channel)
+sherpa-onnx>=2.0.0
+huggingface_hub>=1.33,<2     # one-time model downloads
+
+# Windows app (tray icon + window on Edge WebView2)
+pystray>=0.19.5; sys_platform == "win32"
+pillow>=11; sys_platform == "win32"
+pywebview>=6.2; sys_platform == "win32"
+
+# macOS app (menu bar + window) and its .app build
+rumps>=0.4.0; sys_platform == "darwin"
+pyobjc-framework-WebKit>=12.1; sys_platform == "darwin"
+py2app>=0.28.10; sys_platform == "darwin"
+setuptools>=82

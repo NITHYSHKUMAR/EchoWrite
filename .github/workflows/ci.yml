@@ -1,0 +1,110 @@
+name: tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  windows:
+    # The real installer + cross-platform tests + a real Whisper transcription.
+    # (No audio hardware here: mic / loopback / hotkeys are tested on a real PC.)
+    runs-on: windows-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cache/echowrite/models
+          key: echowrite-onnx-parakeet-v2-int8
+      - name: install.cmd (dictation model + tiny Whisper, shortcuts)
+        shell: cmd
+        run: install.cmd -Model tiny -NoLaunch
+      - name: installer made the app shortcuts
+        shell: pwsh
+        run: |
+          $sm = Join-Path ([Environment]::GetFolderPath("Programs")) "EchoWrite.lnk"
+          $dt = Join-Path ([Environment]::GetFolderPath("Desktop")) "EchoWrite.lnk"
+          foreach ($l in @($sm, $dt)) { if (-not (Test-Path $l)) { throw "missing $l" } }
+          $lnk = (New-Object -ComObject WScript.Shell).CreateShortcut($sm)
+          if ($lnk.TargetPath -notlike "*venv\Scripts\pythonw.exe") { throw "target: $($lnk.TargetPath)" }
+          if (-not (Test-Path "assets\echowrite_win.ico")) { throw "no icon" }
+          Write-Host "PASS shortcuts -> $($lnk.TargetPath) $($lnk.Arguments)"
+      - name: tests
+        shell: pwsh
+        env:
+          ECHOWRITE_E2E: "1"
+          PYTHONUTF8: "1"
+        run: |
+          .\venv\Scripts\python tests\test_core.py
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          .\venv\Scripts\python tests\test_win_dictation.py
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          .\venv\Scripts\python tests\test_win_app.py
+      - name: test tools
+        shell: pwsh
+        run: .\venv\Scripts\python -m pip install -q -r requirements-dev.txt
+      - name: end-to-end UI (real window, every view, voice model download, dictation switch, delete)
+        shell: pwsh
+        run: .\venv\Scripts\python tests\e2e_win_ui.py --out ui-shots-windows
+      - name: dictation pill + app icon (real window on the desktop)
+        shell: pwsh
+        run: .\venv\Scripts\python tests\test_win_pill.py --out ui-shots-windows\pill
+      - name: end-to-end dictation (tray app + daemon + Right Ctrl + paste)
+        shell: pwsh
+        run: .\venv\Scripts\python tests\e2e_win_dictation.py
+      - name: re-running the installer closes the running app; -Uninstall removes the shortcuts
+        shell: pwsh
+        run: |
+          $app = Start-Process -FilePath .\venv\Scripts\pythonw.exe -ArgumentList "echowrite_menubar.py" -PassThru
+          Start-Sleep -Seconds 8
+          if ($app.HasExited) { throw "app didn't start" }
+          powershell -ExecutionPolicy Bypass -File .\install.ps1 -NoModels -NoLaunch
+          if ($LASTEXITCODE -ne 0) { throw "re-run failed" }
+          Start-Sleep -Seconds 1
+          if (-not $app.HasExited) { throw "installer left the app running" }
+          Write-Host "PASS re-run closed the running app"
+          powershell -ExecutionPolicy Bypass -File .\install.ps1 -Uninstall
+          $sm = Join-Path ([Environment]::GetFolderPath("Programs")) "EchoWrite.lnk"
+          if (Test-Path $sm) { throw "uninstall left $sm" }
+          Write-Host "PASS uninstall removed the shortcuts"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ui-shots-windows
+          path: ui-shots-windows
+      - name: recorder CLI starts
+        shell: pwsh
+        run: .\venv\Scripts\python record_meeting.py --help
+
+  macos:
+    runs-on: macos-latest        # Apple Silicon
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2            # the macOS UI check compares with the previous commit
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: dependencies
+        run: |
+          python -m venv venv
+          ./venv/bin/python -m pip install -q --upgrade pip
+          ./venv/bin/python -m pip install -q -r requirements.txt
+      - name: tests
+        env:
+          ECHOWRITE_E2E: "1"
+        run: |
+          ./venv/bin/python tests/test_core.py
+          ./venv/bin/python tests/test_dictation.py
+      - name: macOS UI unchanged by this commit (add [mac-ui-change] to the message when intended)
+        if: ${{ !contains(github.event.head_commit.message, '[mac-ui-change]') }}
+        run: |
+          if ! git rev-parse -q --verify HEAD~1 >/dev/null; then echo "first commit: nothing to compare"; exit 0; fi
+          ./venv/bin/python -m pip install -q -r requirements-dev.txt
+          ./venv/bin/python tests/test_ui_mac_unchanged.py HEAD~1

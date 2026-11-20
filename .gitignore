@@ -1,0 +1,50 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Virtual environments
+venv/
+.venv/
+env/
+
+# Local config / runtime artifacts
+meeting_config.json
+echowrite_settings.json
+echowrite_voices.json
+meetcap_settings.json
+meetcap_voices.json
+meetcap_dictionary.json
+echowrite_dictionary.json
+dictation_stats.jsonl
+interview_config.json
+.echowrite_menubar.log
+
+# py2app build artifacts
+build/
+dist/
+
+# Recorded meetings (audio + transcripts + summaries are personal data)
+recordings/
+*.wav
+*.transcript.txt
+*.notes.txt
+*.speakers.json
+*.summary.md
+
+# Editor / OS
+.DS_Store
+.idea/
+.vscode/
+*.swp
+
+_archive/
+# made from assets/echowrite.png on Windows (echowrite_win.ensure_icon)
+assets/echowrite.ico
+assets/echowrite_win.ico
+# Windows: the running app's PID (install.ps1 closes it before updating)
+.echowrite_app.pid

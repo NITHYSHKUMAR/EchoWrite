@@ -1,0 +1,5 @@
+# Test-only tools (not needed to run EchoWrite).
+#   pip install -r requirements-dev.txt
+# UI tests drive the real window UI: Chrome on macOS, Edge / the app's WebView2 on Windows.
+# No browser download needed (they use the installed browser).
+playwright>=1.50

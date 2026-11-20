@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy"
+        content="default-src 'none'; script-src file: 'self'; style-src file: 'self' 'unsafe-inline'; img-src file: data:; media-src file:; font-src file:">
+  <title>EchoWrite</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <div class="app">
+    <aside class="sidebar">
+      <div class="brand">
+        <div class="logo" id="logo"></div>
+        <span>EchoWrite</span>
+      </div>
+      <nav class="nav" id="nav"></nav>
+      <div class="side-foot">
+        <div class="privacy-pill" id="privacy-pill" title="Recording and transcription run entirely on this Mac. No network calls."></div>
+      </div>
+    </aside>
+    <main class="main">
+      <header class="topbar">
+        <div class="topbar-title">
+          <h1 id="title">Recordings</h1>
+          <div class="subtitle" id="subtitle"></div>
+        </div>
+        <div id="rec-control"></div>
+      </header>
+      <div class="view" id="view"></div>
+    </main>
+  </div>
+  <div class="toasts" id="toasts"></div>
+  <div id="modal-root"></div>
+  <script src="app.js"></script>
+</body>
+</html>
