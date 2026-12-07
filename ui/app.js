@@ -444,7 +444,9 @@ async function loadItems() {
 function statusChip(it) {
   if ((S.job && S.job.id === it.id) || (S.rec.status === "transcribing" && S.rec.stem === it.id)
       || (S.rec.background || []).includes(it.id)) {
-    return `<span class="chip accent"><span class="spinner" style="width:9px;height:9px;border-width:1.5px"></span>Transcribing…</span>`;
+    const p = (S.rec.progress || {})[it.id] || {};
+    const pct = typeof p.pct === "number" ? ` ${p.pct}%` : "…";
+    return `<span class="chip accent" data-prog="${esc(it.id)}" title="${esc(p.stage || "Transcribing")}"><span class="spinner" style="width:9px;height:9px;border-width:1.5px"></span>Transcribing${pct}</span>`;
   }
   if (it.transcriptPath) return `<span class="chip ok">${I.check}Transcript</span>`;
   if (it.audioPath) return `<span class="chip warn">Not transcribed</span>`;
@@ -452,6 +454,11 @@ function statusChip(it) {
 }
 
 function modeChip(it) {
+  if (it.imported) {
+    const fd = it.imported.fileDate ? new Date(it.imported.fileDate) : null;
+    const tip = `Imported from ${it.imported.source || "a file"}${fd ? ` (file dated ${fd.toLocaleDateString([], { day: "numeric", month: "short", year: "numeric" })})` : ""}`;
+    return `<span class="chip" title="${esc(tip)}">Imported</span>`;
+  }
   return { call: '<span class="chip">Call</span>', system: '<span class="chip">System audio</span>', transcript: '<span class="chip">Transcript only</span>' }[it.mode] || "";
 }
 
@@ -504,8 +511,9 @@ async function viewRecordings() {
       <button class="btn" id="import-btn" title="Transcribe an audio or video file (mp3, m4a, mp4, mov, webm…)">Import</button>
       <button class="btn" id="select-btn" data-sel="toggle" title="Select recordings to delete (${W("⌘", "Ctrl")}-click a row)">Select</button>
     </div>
-    <div id="list"></div>
-    <div class="upload-pill-host" id="upload-pill"></div>`;
+    <div id="jobstrip"></div>
+    <div id="list"></div>`;
+  renderJobStrip();
   $("#import-btn", v)?.addEventListener("click", async () => {
     // Progress now shows in the persistent upload pill (see the "import" event
     // handler), driven by the Python import job — no transient toast here.
@@ -521,6 +529,35 @@ async function viewRecordings() {
   if (S.query.trim() && !S.results) S.results = await call("search", { q: S.query });
   renderList();
   paintUploadPill();   // restore the import pill (if a job is in flight) on every entry
+}
+
+// Import / transcription progress above the list: an import isn't in the
+// list until it's done, so without this nothing showed it was running.
+function renderJobStrip() {
+  const el = $("#jobstrip");
+  if (!el) return;
+  const rows = [];
+  const title = (id) => { const it = (S.items || []).find((x) => x.id === id); return it ? titleFor(it) : id; };
+  const j = S.job;
+  if (j && j.kind === "transcribe" && (j.what === "import" || j.id)) {
+    rows.push({ verb: j.what === "import" ? "Importing" : "Transcribing", name: j.what === "import" ? j.label : title(j.id),
+                stage: j.stage || (j.what === "import" ? "Starting" : "Loading the model"), pct: j.pct, queued: j.queued });
+  }
+  for (const id of S.rec.background || []) {
+    const p = (S.rec.progress || {})[id] || {};
+    rows.push({ verb: "Transcribing", name: title(id), stage: p.stage || "Loading the model", pct: p.pct });
+  }
+  el.innerHTML = rows.map((r) => {
+    const pct = typeof r.pct === "number" ? r.pct : null;
+    return `<div class="jobstrip">
+      <span class="spinner" style="width:12px;height:12px;border-width:2px"></span>
+      <div class="js-main">
+        <div class="js-line"><b>${r.verb}</b> ${esc(r.name || "")}
+          <span class="js-stage">· ${pct !== null ? `${pct}%` : ""} ${esc(r.stage.replace(/^Transcribing\s*/, "") || "…")}</span>
+          ${r.queued ? `<span class="js-q">+${r.queued} waiting</span>` : ""}</div>
+        <div class="js-bar ${pct === null ? "indet" : ""}"><i style="width:${pct === null ? 30 : pct}%"></i></div>
+      </div></div>`;
+  }).join("");
 }
 
 function renderList() {
@@ -621,6 +658,7 @@ async function viewDetail(id, find = "") {
           ${it.duration ? `<span>·</span><span>${fmtDur(it.duration)}</span>` : ""}
           ${it.words.total ? `<span>·</span><span>${fmtNum(it.words.total)} words</span>` : ""}
           ${it.noteCount ? `<span>·</span><span>${it.noteCount} note${it.noteCount === 1 ? "" : "s"}</span>` : ""}
+          ${it.imported ? `<span>·</span><span>from ${esc(it.imported.source || "a file")}${it.imported.fileDate ? `, dated ${esc(new Date(it.imported.fileDate).toLocaleDateString([], { day: "numeric", month: "short", year: "numeric" }))}` : ""}</span>` : ""}
           ${modeChip(it)} ${statusChip(it)}
         </div>
       </div>
@@ -1465,10 +1503,12 @@ function viewSettings(page = "settings") {
     <div class="section-sub">Changes apply to the next recording.</div>
     <div class="card rows">
       ${row("System audio only", `Record only what your ${HOST()} plays — no mic. For podcasts, lectures, webinars.`, sw("system_only", st.system_only))}
+      ${row("Speaker echo removal", "On speakers (no headset) your mic also hears the other side. EchoWrite removes their voice from your channel in the transcript and live preview; the recording keeps the raw mic.",
+        `<select data-setting="echo_cancel" style="min-width:150px">${[["auto", "Automatic"], ["on", "Always"], ["off", "Off"]].map(([v, l]) => `<option value="${v}" ${(st.echo_cancel || "auto") === v ? "selected" : ""}>${l}</option>`).join("")}</select>`)}
       ${row("Live transcript preview", "Types out a rough transcript while you record (Record view). The final transcript is made after you stop.", sw("live", st.live))}
-      ${WIN() ? "" : row("Floating live window", "Also show the live transcript in a small window that stays on top of other apps during calls.", sw("float_live_window", st.float_live_window))}
-      ${WIN() ? "" : row("Detect calls", "When Zoom, Teams, FaceTime, Slack, Webex or a browser call starts using your microphone, EchoWrite offers to record it (reads only which app holds the mic, never its audio).", sw("detect_meetings", st.detect_meetings !== false))}
-      ${WIN() || st.detect_meetings === false ? "" : row("Record calls automatically", "Starts recording when a call app opens the microphone and stops 15 s after it lets go.", sw("auto_record_meetings", !!st.auto_record_meetings))}
+      ${row("Floating live window", "Also show the live transcript in a small window that stays on top of other apps during calls.", sw("float_live_window", st.float_live_window))}
+      ${row("Detect calls", W("When Zoom, Teams, FaceTime, Slack, Webex or a browser call starts using your microphone, EchoWrite offers to record it (reads only which app holds the mic, never its audio).", "When Zoom, Teams, Slack, Webex, Discord or a browser call starts using your microphone, EchoWrite offers to record it (reads only which app holds the mic, never its audio)."), sw("detect_meetings", st.detect_meetings !== false))}
+      ${st.detect_meetings === false ? "" : row("Record calls automatically", "Starts recording when a call app opens the microphone and stops 15 s after it lets go.", sw("auto_record_meetings", !!st.auto_record_meetings))}
       ${row("Auto-stop after silence", "Stops and saves when no audio is heard on any channel. The silent tail is trimmed.",
         `<select data-setting="auto_stop_minutes" style="min-width:150px">${[0, 5, 10, 15, 30, 60].map((m) => `<option value="${m}" ${Number(st.auto_stop_minutes) === m ? "selected" : ""}>${m ? `${m} minutes` : "Off"}</option>`).join("")}</select>`)}
     </div>
@@ -1476,7 +1516,7 @@ function viewSettings(page = "settings") {
     <div class="section-title">Transcription</div>
     <div class="section-sub">Runs locally. Models download once and are cached on this ${HOST()}.</div>
     <div class="card rows">
-      ${row("Engine", st.engine === "parakeet" ? "Parakeet (MLX, Apple Silicon) — fastest and most accurate for English." : `faster-whisper on CPU — works on any ${HOST()}, many languages.`,
+      ${row("Engine", st.engine === "parakeet" ? W("Parakeet (MLX, Apple Silicon) — fastest and most accurate for English.", "Parakeet (on this PC's processor) — fastest and most accurate for English.") : `faster-whisper on CPU — works on any ${HOST()}, many languages.`,
         !cfg.models.parakeet ? `<span class="muted">Whisper</span>` : `<div class="segmented" id="engine"><button data-engine="parakeet" class="${st.engine === "parakeet" ? "on" : ""}">Parakeet</button><button data-engine="whisper" class="${st.engine === "whisper" ? "on" : ""}">Whisper</button></div>`)}
       ${row("Model", curModel ? esc(curModel.note) : "",
         `<select data-setting="model">${models.map((m) => `<option value="${esc(m.id)}" ${m.id === st.model ? "selected" : ""}>${esc(m.label)}${m.cached ? "" : " — not downloaded"}</option>`).join("")}</select>
@@ -1510,16 +1550,17 @@ function viewSettings(page = "settings") {
       ${row("Microphone", "Used only while you hold the dictation key.",
         `<select data-setting="dictation_mic"><option value="" ${st.dictation_mic ? "" : "selected"}>${W("macOS", "Windows")} default input</option>${dev.mic.map((d) => `<option value="${esc(d.name)}" ${d.name === st.dictation_mic ? "selected" : ""}>${esc(d.name)}</option>`).join("")}</select>`)}
       ${row("Sounds", "A soft tick when dictation starts and stops.", sw("dictation_sounds", st.dictation_sounds))}
-      ${WIN() ? "" : row("Mute audio while dictating", "Silences your Mac’s output while you speak. Leave off during calls you are recording.", sw("dictation_mute_audio", st.dictation_mute_audio))}
+      ${row("Mute audio while dictating", W("Silences your Mac’s output while you speak. Leave off during calls you are recording.", "Silences your PC’s speakers while you speak. Leave off during calls you are recording."), sw("dictation_mute_audio", st.dictation_mute_audio))}
       ${row("“Press enter” command", "Ending a dictation with “press enter” sends it (chat apps).", sw("dictation_press_enter", st.dictation_press_enter))}
       ${row("Remove filler words", "Drops um, uh and you know. Off = verbatim (your dictionary and voice commands still apply).", sw("dictation_fillers", st.dictation_fillers !== false))}
-      ${WIN() ? "" : row("Match the text around the cursor", "Reads only the text just before and after the cursor when pasting, to fit the first letter’s case, the spaces and the final period. Never stored; never from password fields.", sw("dictation_context", st.dictation_context !== false))}
+      ${row("Match the text around the cursor", "Reads only the text just before and after the cursor when pasting, to fit the first letter’s case, the spaces and the final period. Never stored; never from password fields.", sw("dictation_context", st.dictation_context !== false))}
       ${row("Style per app", "Casual drops the final period of short messages; very casual also starts sentences in lowercase (never “I” or names). Formal keeps the text as cleaned.",
         `<div style="display:grid;grid-template-columns:auto auto;gap:6px 10px;align-items:center;justify-items:end">${[["personal", "Personal chats"], ["work", "Work chats"], ["email", "Email"], ["other", "Everything else"]].map(([c, label]) =>
           `<span class="muted" style="font-size:12px">${label}</span><select data-style="${c}">${[["formal", "Formal"], ["casual", "Casual"], ["very_casual", "Very casual"]].map(([v, l]) =>
             `<option value="${v}" ${((st.dictation_styles || {})[c] || (c === "personal" || c === "work" ? "casual" : "formal")) === v ? "selected" : ""}>${l}</option>`).join("")}</select>`).join("")}</div>`)}
-      ${cfg.enhanceSupported === false ? row("Enhance", "Cleans each dictation with a local AI model (Qwen2.5 7B). Needs a Mac with Apple Silicon for now — dictation here uses the fast rule-based cleanup.", `<span class="muted">${W("Apple Silicon only", "Mac only")}</span>`) : row("Enhance", (dict.enhanceDownloading ? "Downloading Qwen2.5 7B (~4.3 GB, one time)… " : "") +
-        "Cleans each dictation with a local AI model (Qwen2.5 7B): applies self-corrections (“3, no actually 4” → 4), writes numbers as digits, spells names from your dictionary, fixes punctuation, stutters and small grammar slips. Adds ~0.3–0.6 s and ~4.5 GB memory. Off = the fast rule-based cleanup.",
+      ${cfg.enhanceSupported === false ? row("Enhance", W("Cleans each dictation with a local AI model (Qwen2.5 7B). Needs a Mac with Apple Silicon for now — dictation here uses the fast rule-based cleanup.", "Cleans each dictation with a local AI model. Needs llama-cpp-python — run install.cmd again; dictation here uses the fast rule-based cleanup."), `<span class="muted">${W("Apple Silicon only", "Not installed")}</span>`) : row("Enhance", (dict.enhanceDownloading ? W("Downloading Qwen2.5 7B (~4.3 GB, one time)… ", "Downloading Qwen2.5 1.5B (~1 GB, one time)… ") : "") +
+        W("Cleans each dictation with a local AI model (Qwen2.5 7B): applies self-corrections (“3, no actually 4” → 4), writes numbers as digits, spells names from your dictionary, fixes punctuation, stutters and small grammar slips. Adds ~0.3–0.6 s and ~4.5 GB memory. Off = the fast rule-based cleanup.",
+          "Cleans each dictation with a local AI model (Qwen2.5 1.5B, on this PC's processor): applies self-corrections (“3, no actually 4” → 4), writes numbers as digits, spells names from your dictionary, fixes punctuation, stutters and small grammar slips. Adds about a second and ~1.5 GB memory. Off = the fast rule-based cleanup."),
         `${dict.enhanceDownloading ? `<span class="chip accent"><span class="spinner" style="width:9px;height:9px;border-width:1.5px"></span>Downloading…</span>`
           : st.dictation_enhance && !dict.enhanceReady ? `<button class="btn" data-action="downloadEnhanceModel">${I.download}Download</button>` : ""}${sw("dictation_enhance", st.dictation_enhance)}`)}
       ${row("Keep dictation history", "Keeps each dictation's audio and text on this " + HOST() + " for the period you pick (Stats → History). Off keeps nothing and deletes what was kept.",
@@ -1758,6 +1799,13 @@ on("rec", (p) => {
   const prev = S.rec.status;
   S.rec = p.rec;
   S.job = p.job;
+  renderJobStrip();
+  for (const el of document.querySelectorAll("[data-prog]")) {     // the % on "Transcribing" chips
+    const pr = (S.rec.progress || {})[el.dataset.prog];
+    if (!pr) continue;
+    el.title = pr.stage || "Transcribing";
+    el.lastChild.textContent = `Transcribing${typeof pr.pct === "number" ? ` ${pr.pct}%` : "…"}`;
+  }
   if (prev === "idle" && p.rec.status !== "idle") { S.live = []; S.notes = []; S.lastSound = [Date.now(), Date.now()]; }
   const changed = prev !== p.rec.status;
   renderRecControl();

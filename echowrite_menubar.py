@@ -18,6 +18,7 @@ import os
 import plistlib
 import queue
 import re
+import tempfile
 import shutil
 import subprocess
 import sys
@@ -36,7 +37,7 @@ if IS_WINDOWS:
     # Same controller, Windows shell: tray (pystray) + window (pywebview).
     import echowrite_shell_win as rumps
     import echowrite_win as winplat
-    hk = None
+    import echowrite_hotkey_win as hk       # RegisterHotKey: Ctrl+Alt+Shift+R / P / M / N
 else:
     import rumps
     import echowrite_hotkey as hk
@@ -162,6 +163,7 @@ TYPE_DRAIN_S = 1.6
 
 PARAKEET_V2 = "mlx-community/parakeet-tdt-0.6b-v2"
 ENHANCE_MODEL = "mlx-community/Qwen2.5-7B-Instruct-4bit"   # keep in sync with echowrite_dictate.py
+ENHANCE_CPU_MODEL = ("Qwen/Qwen2.5-1.5B-Instruct-GGUF", "qwen2.5-1.5b-instruct-q4_k_m.gguf")   # Windows; same
 ENHANCE_MODEL_LEGACY = "mlx-community/Llama-3.2-3B-Instruct-4bit"   # the pre-2026-11-18 model: used until the new one lands
 MODELS = {
     "parakeet": [
@@ -198,12 +200,13 @@ DEFAULT_SETTINGS = {
     "auto_record_meetings": False, # …or start (and stop after the call) by itself
     "open_window_on_launch": True,
     "voices": True,          # recognize voices on OTHERS (needs the voice model)
+    "echo_cancel": "auto",   # remove the other side's voice the mic hears from speakers: auto | on | off
     # Local dictation (hold fn) — echowrite_dictate.py subprocess
     "dictation": False,
     "dictation_mic": None,   # None = macOS default input
     "dictation_fillers": True,   # remove um / uh / you know (off = verbatim)
     "dictation_history_days": 0, # keep each dictation (audio + text) on this Mac for N days; 0 = off
-    "dictation_context": True,   # macOS: fit case/spaces/punctuation to the text around the cursor
+    "dictation_context": True,   # fit case/spaces/punctuation to the text around the cursor (AX / UI Automation)
     # Style per app type (echowrite_dictate.apply_style): formal | casual | very_casual
     "dictation_styles": {"personal": "casual", "work": "casual", "email": "formal", "other": "formal"},
     "dictation_sounds": True,
@@ -250,7 +253,9 @@ def _clear_history() -> None:
 
 
 def _screen_locked() -> bool:
-    """macOS: is the login session's screen locked (CGSessionCopyCurrentDictionary)?"""
+    """Is the screen locked? macOS: CGSessionCopyCurrentDictionary; Windows: the input desktop."""
+    if IS_WINDOWS:
+        return winplat.screen_locked()
     try:
         import ctypes
         import objc
@@ -265,6 +270,36 @@ def _screen_locked() -> bool:
         return locked
     except Exception:  # noqa: BLE001
         return False
+
+
+JOB_PROGRESS = Path(tempfile.gettempdir()) / "echowrite_job_progress.json"
+
+
+def _read_progress(path) -> dict:
+    """{stage, pct} from a CLI --progress-file ({"stage": "", "pct": None} if none yet)."""
+    out = {"stage": "", "pct": None}
+    if path is None:
+        return out
+    try:
+        d = json.loads(Path(path).read_text())
+        out.update({k: d[k] for k in ("stage", "pct") if k in d})
+    except (OSError, ValueError, TypeError):
+        pass
+    return out
+
+
+def _last_imported_stem() -> str | None:
+    """The recording id of the last `imported <wav>  (…s)` line the import job
+    wrote to the log (record_meeting.import_media)."""
+    try:
+        with open(LOG_PATH, "rb") as f:
+            f.seek(0, 2)
+            f.seek(max(0, f.tell() - 200_000))
+            tail = f.read().decode("utf-8", "replace")
+    except OSError:
+        return None
+    hits = re.findall(r"^imported (.+?\.wav)  \(", tail, re.M)
+    return Path(hits[-1]).stem if hits else None
 
 
 MEETING_POLL_S = 3.0      # how often to look at who holds the microphone
@@ -433,8 +468,12 @@ def load_settings() -> dict:
     except (OSError, ValueError):
         pass
     s.update(saved)
-    if s["engine"] not in MODELS or (s["engine"] == "parakeet" and not MLX_OK):
-        s["engine"] = "parakeet" if MLX_OK else "whisper"   # Parakeet-MLX needs Apple Silicon
+    if IS_WINDOWS and not saved.get("onnx_parakeet_default"):
+        # Windows used to be forced to Whisper (no Parakeet there): move to
+        # Parakeet (ONNX) once — closer to the Mac's transcripts, ~10x faster.
+        s["engine"], s["model"], s["onnx_parakeet_default"] = "parakeet", PARAKEET_V2, True
+    if s["engine"] not in MODELS or (s["engine"] == "parakeet" and not MLX_OK and not IS_WINDOWS):
+        s["engine"] = "parakeet" if MLX_OK else "whisper"   # Parakeet needs MLX, or the ONNX build on Windows
     if s["model"] not in {m["id"] for m in MODELS[s["engine"]]}:
         s["model"] = DEFAULT_MODEL[s["engine"]]
     # Older settings: one extra key from a list, then one recorded shortcut.
@@ -470,10 +509,53 @@ def _hf_hub_dir() -> Path:
 _WEIGHT_SUFFIXES = (".safetensors", ".bin", ".npz", ".gguf", ".onnx")
 
 
+# Without MLX (Windows): Parakeet for meetings is the ONNX build dictation uses
+# (record_meeting._OnnxParakeet). On a 12-min call it was closer to the Mac's
+# MLX transcript than Whisper large-v3-turbo (6.7 / 13.8 % vs 9.8 / 20.4 %
+# word difference) and ~10x faster on CPU (2026-12-05).
+PARAKEET_ONNX_DIR = Path.home() / ".cache" / "echowrite" / "models" / "sherpa-onnx-nemo-parakeet-tdt-0.6b-v2-int8"
+PARAKEET_ONNX_URL = ("https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/"
+                     "sherpa-onnx-nemo-parakeet-tdt-0.6b-v2-int8.tar.bz2")
+if not MLX_OK:
+    MODELS["parakeet"] = [
+        {"id": PARAKEET_V2, "repo": "onnx:" + PARAKEET_ONNX_DIR.name,
+         "label": "Parakeet TDT v2 · English",
+         "note": "Recommended. Closest to the Mac's transcripts and ~10x faster than Whisper on this PC "
+                 "(the model dictation uses)."},
+    ]
+
+
+def _parakeet_onnx_ready() -> bool:
+    return (PARAKEET_ONNX_DIR / "encoder.int8.onnx").exists()
+
+
+def _enhance_supported() -> bool:
+    """Enhance runs here: MLX on Apple Silicon, llama.cpp (CPU) on Windows."""
+    if MLX_OK:
+        return True
+    if IS_WINDOWS:
+        import importlib.util
+        return importlib.util.find_spec("llama_cpp") is not None
+    return False
+
+
+def _enhance_ready() -> bool:
+    """This platform's Enhance model is downloaded."""
+    if IS_WINDOWS:
+        p = _hf_hub_dir() / ("models--" + ENHANCE_CPU_MODEL[0].replace("/", "--")) / "snapshots"
+        try:
+            return any((snap / ENHANCE_CPU_MODEL[1]).is_file() for snap in p.iterdir())
+        except OSError:
+            return False
+    return model_cached(ENHANCE_MODEL)
+
+
 def model_cached(repo: str) -> bool:
     """Fully downloaded = a snapshot with a weights file that resolves, and no
     half-written blob. (huggingface_hub creates snapshots/ before the first
     file lands, so 'the folder exists' said yes mid-download.)"""
+    if repo.startswith("onnx:"):
+        return _parakeet_onnx_ready()
     root = _hf_hub_dir() / ("models--" + repo.replace("/", "--"))
     try:
         if any((root / "blobs").glob("*.incomplete")):
@@ -858,10 +940,10 @@ class EchoWriteApp(rumps.App):
             # must exist first (rumps would create it in run() anyway).
             from AppKit import NSApplication
             NSApplication.sharedApplication()
-            try:
-                self.hotkeys = hk.HotkeyManager()
-            except OSError as e:
-                print(f"hotkeys unavailable: {e}")
+        try:
+            self.hotkeys = hk.HotkeyManager()
+        except OSError as e:
+            print(f"hotkeys unavailable: {e}")
         actions = {
             "toggle_record": self.on_hotkey_record,
             "pause": lambda: self.on_toggle_pause(None),
@@ -885,6 +967,9 @@ class EchoWriteApp(rumps.App):
         global _APP
         _APP = self
         if not IS_WINDOWS:
+            self._meeting_timer = rumps.Timer(self._meeting_tick, MEETING_POLL_S)
+            self._meeting_timer.start()
+        else:                             # call detection + warm-up after sleep / unlock, as on the Mac
             self._meeting_timer = rumps.Timer(self._meeting_tick, MEETING_POLL_S)
             self._meeting_timer.start()
 
@@ -912,7 +997,10 @@ class EchoWriteApp(rumps.App):
                                                "Click to record this call.", data={"echowrite": "record-meeting"})
                         except Exception:  # noqa: BLE001
                             pass
-                        self._push("toast", {"text": f"{name} is using your microphone — Record from the menu bar or press ⌃⌥⌘R to record this call",
+                        keys = next((h["keys"] for h in self.hotkey_status if h["ok"]), "")
+                        where = "the tray icon" if IS_WINDOWS else "the menu bar"
+                        self._push("toast", {"text": f"{name} is using your microphone — Record from {where}"
+                                                     + (f" or press {keys}" if keys else "") + " to record this call",
                                              "kind": "ok"})
             return
         if self._meeting is None:
@@ -972,7 +1060,9 @@ class EchoWriteApp(rumps.App):
             args.append("--keep-fillers")
         if not s.get("dictation_context", True):
             args.append("--no-context")
-        if s.get("dictation_enhance") and MLX_OK:
+        if s.get("dictation_enhance") and IS_WINDOWS and _enhance_ready():
+            args.append("--enhance")                  # the daemon finds the GGUF itself
+        elif s.get("dictation_enhance") and MLX_OK:
             # A local model folder (a fine-tuned Enhance model)
             # wins if set and present; else the older model keeps Enhance working
             # until the new one is downloaded.
@@ -1250,8 +1340,9 @@ class EchoWriteApp(rumps.App):
         self._set_setting("live", not self.settings["live"])
 
     def _set_setting(self, key: str, value) -> None:
-        if key == "dictation_enhance" and value and not MLX_OK:
-            raise ValueError("Enhance needs a Mac with Apple Silicon for now")
+        if key == "dictation_enhance" and value and not _enhance_supported():
+            raise ValueError("Enhance needs a Mac with Apple Silicon (or Windows)" if not IS_WINDOWS else
+                             "Enhance needs llama-cpp-python — run install.cmd again")
         s = self.settings
         if key == "engine":
             if value not in MODELS:
@@ -1284,12 +1375,16 @@ class EchoWriteApp(rumps.App):
 
         elif key == "auto_stop_minutes":
             s[key] = max(0, min(240, int(value)))
+        elif key == "echo_cancel":
+            if value not in ("auto", "on", "off"):
+                raise ValueError("echo cancellation: auto, on or off")
+            s[key] = value
         elif key == "open_at_login":
             self._set_login_item(bool(value))
         else:
             raise ValueError(f"unknown setting {key!r}")
         save_settings(s)
-        if key == "dictation_enhance" and value and not model_cached(ENHANCE_MODEL):
+        if key == "dictation_enhance" and value and not _enhance_ready():
             self._download_enhance_model()     # dictation restarts with --enhance when it lands
         self.system_only_item.state = int(s["system_only"])
         self.live_item.state = int(s["live"])
@@ -1449,6 +1544,10 @@ class EchoWriteApp(rumps.App):
             args += ["--auto-stop-minutes", str(auto_stop)]
         if not self.settings["voices"]:
             args.append("--no-voices")
+        args += ["--echo-cancel", self.settings.get("echo_cancel", "auto")]
+        # The recorder transcribes by itself after "saved"; one file per process.
+        self._rec_progress = Path(tempfile.gettempdir()) / f"echowrite_rec_{os.getpid()}_{time.time_ns()}.json"
+        args += ["--progress-file", str(self._rec_progress)]
 
         # Close any leftover window from the previous recording so we get a
         # fresh transcript pane per session.
@@ -1456,9 +1555,13 @@ class EchoWriteApp(rumps.App):
             self.live_window.close()
             self.live_window = None
 
-        if live and self.settings.get("float_live_window") and not IS_WINDOWS:
+        if live and self.settings.get("float_live_window"):
             try:
-                self.live_window = LiveTranscriptWindow()
+                if IS_WINDOWS:
+                    import echowrite_window_win as ww
+                    self.live_window = ww.LiveWindow()
+                else:
+                    self.live_window = LiveTranscriptWindow()
             except Exception as e:  # noqa: BLE001
                 self._notify("Live window unavailable",
                              f"{e}. Recording will still proceed without it.")
@@ -1657,7 +1760,9 @@ class EchoWriteApp(rumps.App):
             pass
         self.background.append({"proc": proc, "stem": stem, "reader": self.reader_thread,
                                 "log": self.log_handle, "events": self.events,
-                                "since": datetime.now()})
+                                "since": datetime.now(),
+                                "progress": getattr(self, "_rec_progress", None)})
+        self._rec_progress = None
         self.reader_thread = None
         self.log_handle = None
         self.events = queue.Queue()
@@ -1675,6 +1780,8 @@ class EchoWriteApp(rumps.App):
             if rc is None:
                 continue
             self.background.remove(entry)
+            if entry.get("progress") is not None:
+                entry["progress"].unlink(missing_ok=True)
             if entry["reader"] is not None:
                 entry["reader"].join(timeout=1.0)
             if entry["log"] is not None:
@@ -1712,14 +1819,26 @@ class EchoWriteApp(rumps.App):
             "elapsed": self._elapsed(),
             "stem": self.rec_stem,
             "background": [e["stem"] for e in self.background],   # still transcribing
+            "progress": self._progress_map(),                      # {stem: {stage, pct}}
             "noteCount": len(self.rec_notes),
             **self.rec_opts,
         }
 
+    def _progress_map(self) -> dict:
+        out = {e["stem"]: _read_progress(e.get("progress")) for e in self.background}
+        if self.job is not None and self.job.get("id") and self.job["kind"] == "transcribe":
+            out[self.job["id"]] = _read_progress(JOB_PROGRESS)
+        return out
+
     def _job_state(self):
         if self.job is None:
             return None
-        return {"id": self.job.get("id"), "kind": self.job["kind"]}
+        st = {"id": self.job.get("id"), "kind": self.job["kind"], "what": self.job.get("what"),
+              "label": self.job.get("label") or "", "queued": len(self._imports),
+              "stage": "", "pct": None}
+        if self.job["kind"] == "transcribe":
+            st.update(_read_progress(JOB_PROGRESS))
+        return st
 
     def _push_rec(self) -> None:
         if self.main_window is not None:
@@ -1742,6 +1861,11 @@ class EchoWriteApp(rumps.App):
         self._poll_job()
         self._poll_background()
 
+        if self.proc is None and (self.job is not None or self.background) and self._window_visible():
+            now = time.monotonic()
+            if now - getattr(self, "_progress_pushed", 0.0) >= 0.5:   # the % on screen
+                self._progress_pushed = now
+                self._push_rec()
         if self.proc is None:
             # Nothing recording. Keep the timer running only while there's
             # a window, a background job, or a background transcription.
@@ -1810,9 +1934,12 @@ class EchoWriteApp(rumps.App):
     # ---------- background jobs ----------
 
     def _start_job(self, kind: str, args: list[str], rec_id: str | None = None,
-                   env: dict | None = None, what: str | None = None) -> None:
+                   env: dict | None = None, what: str | None = None, label: str = "") -> None:
         if self.job is not None:
             raise RuntimeError("Another transcription or download is already running")
+        if kind == "transcribe":                     # the app shows its stage and %
+            JOB_PROGRESS.unlink(missing_ok=True)
+            args = [*args, "--progress-file", str(JOB_PROGRESS)]
         # Popen dups the fd for the child; close ours right away.
         with open(LOG_PATH, "ab") as log:
             proc = subprocess.Popen(
@@ -1820,7 +1947,7 @@ class EchoWriteApp(rumps.App):
                 cwd=str(HERE), **_spawn_kwargs(),
                 env=env if env is not None else _child_env(),
             )
-        self.job = {"kind": kind, "proc": proc, "id": rec_id, "what": what}
+        self.job = {"kind": kind, "proc": proc, "id": rec_id, "what": what, "label": label}
         self.timer.start()
         self._push_rec()
 
@@ -1837,9 +1964,14 @@ class EchoWriteApp(rumps.App):
             return
         if job["kind"] == "transcribe":
             self.rebuild_history_menu()
+            opened = None
             if job.get("what") == "import":
                 label = getattr(self, "jobs_label", "")
                 if rc == 0:
+                    # An import is dated like the file (often months ago), so it
+                    # sorts far down the list and looked like nothing happened:
+                    # open it instead.
+                    opened = _last_imported_stem()
                     self._banner("Imported and transcribed", label)
                     # If more files are queued, _next_import() (below) pushes the
                     # next "processing" state; only show the final check here.
@@ -1857,6 +1989,9 @@ class EchoWriteApp(rumps.App):
                 self._notify("Transcription failed", f"See {LOG_PATH}")
             self.library.scan()
             self._push("library", {})
+            if opened and self.library.get(opened) and not self._imports:
+                self.show_window()
+                self._push("navigate", {"view": "detail", "id": opened})
         else:
             label = {"voice": "Voice model", "enhance": "Enhance model"}.get(job["what"], "Model")
             if rc == 0:
@@ -1869,7 +2004,7 @@ class EchoWriteApp(rumps.App):
         # refused then): start it now. Not after a failed Enhance download,
         # so a broken network can't loop.
         if job.get("what") != "enhance" and self.settings.get("dictation_enhance") \
-                and not model_cached(ENHANCE_MODEL):
+                and _enhance_supported() and not _enhance_ready():
             self._download_enhance_model()
         self._next_import()
         self._push_rec()
@@ -2007,6 +2142,7 @@ class EchoWriteApp(rumps.App):
                 "--engine", engine, "--model", model]
         if not self.settings["voices"]:
             args.append("--no-voices")
+        args += ["--echo-cancel", self.settings.get("echo_cancel", "auto")]
         self._start_job("transcribe", args, rec_id=rec_id)
 
     def _next_import(self) -> None:
@@ -2025,7 +2161,8 @@ class EchoWriteApp(rumps.App):
             return
         path = self._imports.pop(0)
         self._start_job("transcribe", [str(PYTHON), str(RECORD_SCRIPT), "--import", path,
-                                       "--engine", engine, "--model", model, "--no-voices"], what="import")
+                                       "--engine", engine, "--model", model, "--no-voices"], what="import",
+                        label=Path(path).name)
         self.jobs_label = Path(path).name
         self._import_src = path            # kept so a failed import can be retried
         # OS banner for when the window is closed; the in-window status is the
@@ -2039,6 +2176,18 @@ class EchoWriteApp(rumps.App):
         entry = _model_entry(self.settings["engine"], self.settings["model"])
         if entry is None or model_cached(entry["repo"]):
             return
+        if entry["repo"].startswith("onnx:"):       # Windows Parakeet: the sherpa-onnx release (same as install.ps1)
+            self._start_job("download", [
+                str(PYTHON), "-c",
+                "import sys, pathlib, tarfile, tempfile, urllib.request\n"
+                "dest = pathlib.Path(sys.argv[1]).parent; dest.mkdir(parents=True, exist_ok=True)\n"
+                "with tempfile.TemporaryDirectory() as td:\n"
+                "    f = pathlib.Path(td) / 'm.tar.bz2'; urllib.request.urlretrieve(sys.argv[2], f)\n"
+                "    with tarfile.open(f, 'r:bz2') as t: t.extractall(dest, filter='data')\n",
+                str(PARAKEET_ONNX_DIR), PARAKEET_ONNX_URL,
+            ], what="asr")
+            self._push("config", self._config())
+            return
         # The one deliberate network call: an explicit, user-initiated model
         # download. Recording/transcription stay offline (HF_HUB_OFFLINE=1).
         env = _child_env(HF_HUB_OFFLINE="0")
@@ -2051,16 +2200,23 @@ class EchoWriteApp(rumps.App):
         self._push("config", self._config())
 
     def _download_enhance_model(self) -> None:
-        if model_cached(ENHANCE_MODEL) or (self.job and self.job.get("what") == "enhance"):
+        if _enhance_ready() or (self.job and self.job.get("what") == "enhance"):
             return
         if self.job is not None:
             self._notify("Enhance model", "Another download or transcription is running — try again when it finishes.")
             return
-        self._start_job("download", [
-            str(PYTHON), "-c",
-            "import sys; from huggingface_hub import snapshot_download; snapshot_download(sys.argv[1])",
-            ENHANCE_MODEL,
-        ], env=_child_env(HF_HUB_OFFLINE="0"), what="enhance")
+        if IS_WINDOWS:                              # one GGUF file, not the whole repo (every quant)
+            self._start_job("download", [
+                str(PYTHON), "-c",
+                "import sys; from huggingface_hub import hf_hub_download; hf_hub_download(sys.argv[1], sys.argv[2])",
+                *ENHANCE_CPU_MODEL,
+            ], env=_child_env(HF_HUB_OFFLINE="0"), what="enhance")
+        else:
+            self._start_job("download", [
+                str(PYTHON), "-c",
+                "import sys; from huggingface_hub import snapshot_download; snapshot_download(sys.argv[1])",
+                ENHANCE_MODEL,
+            ], env=_child_env(HF_HUB_OFFLINE="0"), what="enhance")
         self._push("config", self._config())
 
     def _download_voice_model(self) -> None:
@@ -2128,7 +2284,7 @@ class EchoWriteApp(rumps.App):
             "models": {
                 eng: [{"id": m["id"], "label": m["label"], "note": m["note"],
                        "cached": model_cached(m["repo"])} for m in ms]
-                for eng, ms in MODELS.items() if MLX_OK or eng != "parakeet"
+                for eng, ms in MODELS.items() if MLX_OK or IS_WINDOWS or eng != "parakeet"
             },
             "download": bool(self.job and self.job["kind"] == "download"
                              and self.job["what"] == "asr"),
@@ -2144,7 +2300,7 @@ class EchoWriteApp(rumps.App):
                 "gestures": self._gesture_rows(),
                 "shortcuts": [sc.get("label") or "?" for sc in self._shortcuts()],
                 "shortcut": self._shortcut_names(),
-                "enhanceReady": model_cached(ENHANCE_MODEL),
+                "enhanceReady": _enhance_ready(),
                 "enhanceDownloading": bool(self.job and self.job.get("what") == "enhance"),
                 "dictionary": self._dictionary(),
             },
@@ -2152,7 +2308,7 @@ class EchoWriteApp(rumps.App):
             "recordingsDir": str(RECORDINGS_DIR),
             "version": VERSION,
             "platform": "windows" if IS_WINDOWS else "mac",
-            "enhanceSupported": MLX_OK,
+            "enhanceSupported": _enhance_supported(),
             "build": updates.current_version(HERE),
             "engineLabel": "Parakeet" if engine == "parakeet" else "Whisper",
         }
@@ -2293,8 +2449,8 @@ class EchoWriteApp(rumps.App):
             return None
         if cmd == "transcribe":
             return self._transcribe(args["id"])
-        if cmd == "importFiles":
-            paths = choose_media_files()
+        if cmd in ("importFiles", "importPaths"):
+            paths = choose_media_files() if cmd == "importFiles" else [str(x) for x in args.get("paths") or []]
             if paths:
                 self._imports += paths
                 # Show the pill right away, even if this import waits behind
